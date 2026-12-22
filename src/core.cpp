@@ -2,6 +2,7 @@
 // Transcribed 1:1 from the pre-refactor avisynth-embedded implementation so
 // that output is byte-identical (M1 gate: T1-T16 PASS + byte-identical dumps).
 #include "core.h"
+#include "simd/kernels.hpp"
 
 namespace hdragc {
 
@@ -12,35 +13,55 @@ const float kBayer8[8][8] = {
   {15,47, 7,39,13,45, 5,37},{63,31,55,23,61,29,53,21}
 };
 
+// The best SIMD kernels of this CPU. All of them give the same output as the C ones.
+static const KernelTable& Simd()
+{
+    static const KernelTable* table = [] {
+        const KernelTable* t = nullptr;
+        Isa isa;
+        selectKernels(-1, &t, &isa);
+        return t;
+    }();
+    return *table;
+}
+
 float DitherLsb(int x, int y, DitherMode dm, const float* blue)
 {
     if (dm == DITHER_BLUE && blue) return blue[(y & 63) * 64 + (x & 63)] - 0.5f;
     return (kBayer8[y & 7][x & 7] + 0.5f) / 64.0f - 0.5f;
 }
 
+// One row of the dither pattern (it repeats every 64 pixels); zero without dithering
+static void DitherRow(int y, bool dither, DitherMode dm, const float* blue, float row[kDitherSize])
+{
+    for (int x = 0; x < kDitherSize; x++) row[x] = dither ? DitherLsb(x, y, dm, blue) : 0.0f;
+}
+
+static void LoadRow(const uint8_t* s, float* d, int n, int bits, float peak)
+{
+    if (bits == 8) Simd().load8(s, d, n, peak);
+    else           Simd().load16((const uint16_t*)s, d, n, peak);
+}
+
+static void StoreRow(const float* s, uint8_t* d, int n, int bits, const float* dither)
+{
+    const double peak = (double)((1 << bits) - 1);
+    if (bits == 8) Simd().store8(s, d, n, peak, dither);
+    else           Simd().store16(s, (uint16_t*)d, n, peak, dither);
+}
+
 void ProcessPlane(const uint8_t* sp, int spitch, uint8_t* dp, int dpitch,
                   int rowbytes, int h, int sbits, int dbits, DitherMode dm,
                   const float* blue)
 {
-    const int selem = (sbits == 8) ? 1 : 2;
-    const int elems = rowbytes / selem;
-    const float smax = (float)((1 << sbits) - 1);
-    const float dmax = (float)((1 << dbits) - 1);
+    const int elems = rowbytes / ((sbits == 8) ? 1 : 2);
     const bool dither = (dm != DITHER_NONE) && (dbits < sbits);
+    std::vector<float> row(elems);
+    float drow[kDitherSize];
     for (int y = 0; y < h; y++) {
-        const uint8_t* srow = sp + (size_t)y * spitch;
-        uint8_t* drow = dp + (size_t)y * dpitch;
-        for (int x = 0; x < elems; x++) {
-            float f = (sbits == 8) ? (float)srow[x] / smax
-                                   : (float)((const uint16_t*)srow)[x] / smax;
-            double v = (double)f * (double)dmax;
-            if (dither) v += (double)DitherLsb(x, y, dm, blue);
-            long iv = lrint(v);
-            if (iv < 0) iv = 0;
-            if (iv > (long)dmax) iv = (long)dmax;
-            if (dbits == 8) drow[x] = (uint8_t)iv;
-            else            ((uint16_t*)drow)[x] = (uint16_t)iv;
-        }
+        LoadRow(sp + (size_t)y * spitch, row.data(), elems, sbits, (float)((1 << sbits) - 1));
+        DitherRow(y, dither, dm, blue, drow);
+        StoreRow(row.data(), dp + (size_t)y * dpitch, elems, dbits, drow);
     }
 }
 
@@ -52,47 +73,50 @@ static void Downsample2x(const Buffer& s, Buffer& dst)
     const int dw = (s.w / 2) < 1 ? 1 : (s.w / 2);
     const int dh = (s.h / 2) < 1 ? 1 : (s.h / 2);
     dst.alloc(dw, dh);
-    auto clampi = [](int v, int m) { return v < 0 ? 0 : (v >= m ? m - 1 : v); };
-    static const float c[5] = {1,4,6,4,1};
     std::vector<float> tmp((size_t)dw * s.h);
-    for (int y = 0; y < s.h; y++) {
-        const float* row = &s.d[(size_t)y * s.w];
-        for (int x = 0; x < dw; x++) {
-            float v = 0.f;
-            for (int k = -2; k <= 2; k++)
-                v += c[k+2] * row[clampi(2*x + k, s.w)];
-            tmp[(size_t)y * dw + x] = v / 16.f;
-        }
-    }
+    for (int y = 0; y < s.h; y++)
+        Simd().downRow(&s.d[(size_t)y * s.w], s.w, &tmp[(size_t)y * dw], dw);
     for (int y = 0; y < dh; y++) {
-        for (int x = 0; x < dw; x++) {
-            float v = 0.f;
-            for (int k = -2; k <= 2; k++)
-                v += c[k+2] * tmp[(size_t)clampi(2*y + k, s.h) * dw + x];
-            dst.d[(size_t)y * dw + x] = v / 16.f;
-        }
+        const float* rows[5];
+        for (int k = 0; k < 5; k++)
+            rows[k] = &tmp[(size_t)std::min(std::max(2*y + k - 2, 0), s.h - 1) * dw];
+        Simd().downColumn(rows, &dst.d[(size_t)y * dw], dw);
     }
 }
+
+// Source rows y0, y1 and the weight of y1 for row y of a plane of doubled height
+struct RowPair { int y0, y1; float f; };
+static RowPair RowsFor(int y, int sh)
+{
+    const int a = (y & 1) ? (y >> 1) : (y >> 1) - 1;
+    return RowPair{ std::max(a, 0), std::min(a + 1, sh - 1), (y & 1) ? 0.25f : 0.75f };
+}
+
+// Rows of a plane enlarged horizontally to dw (copied if it has that width), each computed once while y rises
+class WideRows {
+    const Buffer& s_; int dw_; std::vector<float> buf_; int have_[2] = { -1, -1 };
+public:
+    WideRows(const Buffer& s, int dw) : s_(s), dw_(dw), buf_((size_t)dw * 2) {}
+    const float* row(int y)
+    {
+        const float* src = &s_.d[(size_t)y * s_.w];
+        if (dw_ == s_.w) return src;
+        float* d = &buf_[(size_t)(y & 1) * dw_];
+        if (have_[y & 1] != y) { Simd().upRow(src, s_.w, d, dw_); have_[y & 1] = y; }
+        return d;
+    }
+};
 
 static void Upsample2x(const Buffer& s, Buffer& dst, int dw, int dh)
 {
     dst.alloc(dw, dh);
+    WideRows wide(s, dw);
     for (int y = 0; y < dh; y++) {
-        float gy = (y + 0.5f) * 0.5f - 0.5f;
-        int y0 = (int)floorf(gy); float fy = gy - y0;
-        int y1 = y0 + 1;
-        y0 = y0 < 0 ? 0 : (y0 >= s.h ? s.h - 1 : y0);
-        y1 = y1 < 0 ? 0 : (y1 >= s.h ? s.h - 1 : y1);
-        for (int x = 0; x < dw; x++) {
-            float gx = (x + 0.5f) * 0.5f - 0.5f;
-            int x0 = (int)floorf(gx); float fx = gx - x0;
-            int x1 = x0 + 1;
-            x0 = x0 < 0 ? 0 : (x0 >= s.w ? s.w - 1 : x0);
-            x1 = x1 < 0 ? 0 : (x1 >= s.w ? s.w - 1 : x1);
-            float a = s.d[(size_t)y0*s.w + x0], b = s.d[(size_t)y0*s.w + x1];
-            float c2 = s.d[(size_t)y1*s.w + x0], e = s.d[(size_t)y1*s.w + x1];
-            dst.d[(size_t)y*dw + x] = (a + fx*(b-a)) * (1-fy) + (c2 + fx*(e-c2)) * fy;
-        }
+        float* d = &dst.d[(size_t)y * dw];
+        if (dh == s.h) { memcpy(d, wide.row(y), (size_t)dw * sizeof(float)); continue; }
+        const RowPair r = RowsFor(y, s.h);
+        const float* a = wide.row(r.y0);
+        Simd().blendRows(a, wide.row(r.y1), r.f, d, dw);
     }
 }
 
@@ -121,7 +145,28 @@ TemporalAnalyzer::TemporalAnalyzer(FrameSrc src, int src_bits, bool auto_points,
       fixed_black_(fixed_black), fixed_white_(fixed_white), shadow_thr_(shadow_threshold),
       alpha_(1.0f - temporal), radius_(radius), mode_(mode),
       scene_cut_(scene_cut), scene_cut_low_(scene_cut_low),
-      cooldown_init_(cooldown), cooldown_(0), suspect_(0) {}
+      cooldown_init_(cooldown)
+{
+    // The weight of the start value is temporal^lead_: below 1/1024.
+    lead_ = temporal > 0.f && temporal < 1.f ? (int)ceil(log(1.0 / 1024.0) / log((double)temporal)) : 8;
+    lead_ = std::min(700, std::max(8, lead_));
+}
+
+void TemporalAnalyzer::Range(int n, int& lo, int& hi) const
+{
+    lo = std::max(0, n - (mode_ == 1 ? radius_ : lead_));
+    hi = mode_ == 1 ? std::min(src_.num_frames - 1, n + radius_) : n;
+}
+
+std::vector<int> TemporalAnalyzer::MissingFrames(int n)
+{
+    int lo, hi;
+    Range(n, lo, hi);
+    std::vector<int> r;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int k = lo; k <= hi; k++) if (!raw_cache_.count(k)) r.push_back(k);
+    return r;
+}
 
 TemporalAnalyzer::FrameState TemporalAnalyzer::Lerp(const FrameState& p, const RawFrameParams& r, float a)
 {
@@ -131,66 +176,44 @@ TemporalAnalyzer::FrameState TemporalAnalyzer::Lerp(const FrameState& p, const R
                        r.dark };
 }
 
+// The state depends only on the clip, not on the order in which frames are requested: the IIR filter always starts
+// lead_ frames before n, where its start value has faded out.
 TemporalAnalyzer::FrameState TemporalAnalyzer::GetState(int n, void* ctx)
 {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = state_cache_.find(n);
-    if (it != state_cache_.end()) return it->second;
+    int lo, hi;
+    Range(n, lo, hi);
 
     if (mode_ == 1) {
         FrameState acc { 0, 0, 0, 0 };
-        int cnt = 0;
-        for (int k = n - radius_; k <= n + radius_; k++) {
-            if (k < 0 || k >= src_.num_frames) continue;
+        for (int k = lo; k <= hi; k++) {
             RawFrameParams r = GetRaw(k, ctx);
             acc.black += r.black; acc.white += r.white; acc.tau += r.tau;
-            cnt++;
         }
-        if (cnt == 0) cnt = 1;
-        FrameState s { acc.black / cnt, acc.white / cnt, acc.tau / cnt, 0 };
-        state_cache_[n] = s;
-        return s;
+        const int cnt = hi - lo + 1;
+        return FrameState { acc.black / cnt, acc.white / cnt, acc.tau / cnt, 0 };
     }
 
-    int m = -1;
-    if (!state_cache_.empty()) {
-        auto it2 = state_cache_.lower_bound(n);
-        if (it2 != state_cache_.begin()) { --it2; m = it2->first; }
-    }
-    const int max_gap = radius_ * 2;
-    if (m < 0 || n - m > max_gap) {
-        RawFrameParams r = GetRaw(n, ctx);
-        FrameState s { r.black, r.white, r.tau, r.dark };
-        state_cache_[n] = s;
-        cooldown_ = cooldown_init_; suspect_ = 0;
-        return s;
-    }
-    for (int i = m + 1; i <= n; i++) {
-        RawFrameParams r  = GetRaw(i, ctx);
-        RawFrameParams rp = GetRaw(i - 1, ctx);
+    RawFrameParams rp = GetRaw(lo, ctx);
+    FrameState cur { rp.black, rp.white, rp.tau, rp.dark };
+    bool suspect = false;
+    for (int i = lo + 1; i <= n; i++) {
+        RawFrameParams r = GetRaw(i, ctx);
         r.score = SceneScoreV2(rp, r);
-        const FrameState& prev = state_cache_[i - 1];
-        FrameState cur;
-        if (cooldown_ > 0) cooldown_--;
-        if (r.score >= scene_cut_) {
+        if (r.score >= scene_cut_ || (r.score >= scene_cut_low_ && suspect)) {
             cur = FrameState{ r.black, r.white, r.tau, r.dark };
-            cooldown_ = cooldown_init_; suspect_ = 0;
+            suspect = false;
         } else if (r.score >= scene_cut_low_) {
-            if (suspect_) {
-                cur = FrameState{ r.black, r.white, r.tau, r.dark };
-                cooldown_ = cooldown_init_; suspect_ = 0;
-            } else {
-                suspect_ = 1;
-                float a = alpha_ * 2.5f; if (a > 1.f) a = 1.f;
-                cur = Lerp(prev, r, a);
-            }
+            suspect = true;
+            float a = alpha_ * 2.5f; if (a > 1.f) a = 1.f;
+            cur = Lerp(cur, r, a);
         } else {
-            suspect_ = 0;
-            cur = Lerp(prev, r, alpha_);
+            suspect = false;
+            cur = Lerp(cur, r, alpha_);
         }
-        state_cache_[i] = cur;
+        rp = r;
     }
-    return state_cache_[n];
+    return cur;
 }
 
 RawFrameParams TemporalAnalyzer::GetRaw(int n, void* ctx)
@@ -238,13 +261,25 @@ RawFrameParams TemporalAnalyzer::GetRaw(int n, void* ctx)
 }
 
 // ---- chroma ----
-static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh)
+// Enlarges a map of pyramid base size to dw x dh. Each axis follows the pyramid level sizes (lw[i], lh[i], i = L is the
+// base) up to its target, so the map stays aligned with the picture at sizes that do not halve evenly (e.g. 1080p) and
+// when only one axis is subsampled (4:2:2).
+static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh, const int* lw, const int* lh, int L)
 {
     Buffer cur = s;
-    while (cur.w < dw || cur.h < dh) {
+    if (cur.w > dw || cur.h > dh) {   // tiny frames: base larger than the chroma planes
         Buffer nx;
-        int tw = cur.w * 2 < dw ? cur.w * 2 : dw;
-        int th = cur.h * 2 < dh ? cur.h * 2 : dh;
+        nx.alloc(std::min(cur.w, dw), std::min(cur.h, dh));
+        for (int y = 0; y < nx.h; y++)
+            for (int x = 0; x < nx.w; x++)
+                nx.d[(size_t)y * nx.w + x] = cur.d[(size_t)(y * cur.h / nx.h) * cur.w + x * cur.w / nx.w];
+        cur = nx;
+    }
+    for (int i = L - 1; i >= 0; i--) {
+        const int tw = (lw[i] <= dw && lw[i] > cur.w) ? lw[i] : cur.w;
+        const int th = (lh[i] <= dh && lh[i] > cur.h) ? lh[i] : cur.h;
+        if (tw == cur.w && th == cur.h) continue;
+        Buffer nx;
         Upsample2x(cur, nx, tw, th);
         cur = nx;
     }
@@ -254,7 +289,8 @@ static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh)
 static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
                             WritablePlaneView& du, WritablePlaneView& dv,
                             const Buffer& yin_base, const Buffer& yout_base,
-                            const Buffer& yout_full, int sbits, int dbits,
+                            const Buffer& yout_full, const int* lw, const int* lh, int L,
+                            int sbits, int dbits,
                             ChromaMode mode, float g_sat, float mix, float softknee,
                             DitherMode dm, const float* blue)
 {
@@ -268,19 +304,15 @@ static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
 
     // CAST-PRESERVING saturation (fix tint kekuningan, temuan #12): boost hanya
     // komponen AC chroma; cast DC scene (rata-rata offset) dipertahankan penuh.
-    double cast_du = 0.0, cast_dv = 0.0;
+    uint64_t sum_u = 0, sum_v = 0;
     for (int y = 0; y < ch; y++) {
         const uint8_t* ur = suv.data + (size_t)y * suv.stride;
         const uint8_t* vr = svv.data + (size_t)y * svv.stride;
-        for (int x = 0; x < cw; x++) {
-            float uin = (sbits == 8) ? (float)ur[x] : (float)((const uint16_t*)ur)[x];
-            float vin = (sbits == 8) ? (float)vr[x] : (float)((const uint16_t*)vr)[x];
-            cast_du += (uin - s_neutral) / smax;
-            cast_dv += (vin - s_neutral) / smax;
-        }
+        if (sbits == 8) { sum_u += Simd().sum8(ur, cw); sum_v += Simd().sum8(vr, cw); }
+        else { sum_u += Simd().sum16((const uint16_t*)ur, cw); sum_v += Simd().sum16((const uint16_t*)vr, cw); }
     }
-    cast_du /= (double)(cw * ch);
-    cast_dv /= (double)(cw * ch);
+    const double cast_du = ((double)sum_u / ((double)cw * ch) - s_neutral) / smax;
+    const double cast_dv = ((double)sum_v / ((double)cw * ch) - s_neutral) / smax;
 
     Buffer rup;
     if (mode == CHROMA_LUMA_RATIO) {
@@ -290,52 +322,30 @@ static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
             float r = (yout_base.d[j] + eps) / (yin_base.d[j] + eps);
             rbase.d[j] = std::min(1.5f, std::max(0.8f, r));
         }
-        UpsampleTo(rbase, rup, cw, ch);
+        UpsampleTo(rbase, rup, cw, ch, lw, lh, L);
     }
 
+    ChromaArgs a { s_neutral, smax, d_neutral, dmax, cast_du, cast_dv, g_sat, mix, softknee };
+    const bool ratio = mode == CHROMA_LUMA_RATIO;
+    std::vector<float> ub(cw), vb(cw), luma(cw);
+    std::vector<double> ud(cw), vd(cw);
+    float drow[kDitherSize];
     for (int y = 0; y < ch; y++) {
-        const uint8_t* ur = suv.data + (size_t)y * suv.stride;
-        const uint8_t* vr = svv.data + (size_t)y * svv.stride;
+        LoadRow(suv.data + (size_t)y * suv.stride, ub.data(), cw, sbits, 1.0f);
+        LoadRow(svv.data + (size_t)y * svv.stride, vb.data(), cw, sbits, 1.0f);
+        const float* lrow = &yout_full.d[(size_t)(y * (H / ch)) * W];
+        if (ratio) for (int x = 0; x < cw; x++) luma[x] = lrow[x * (W / cw)];
+        Simd().chroma(a, ub.data(), vb.data(), ratio ? &rup.d[(size_t)y * cw] : nullptr,
+                      ratio ? luma.data() : nullptr, ud.data(), vd.data(), cw);
+        DitherRow(y, dither, dm, blue, drow);
         uint8_t* uo = du.data + (size_t)y * du.stride;
         uint8_t* vo = dv.data + (size_t)y * dv.stride;
-        int ly = (int)((double)y * H / ch); if (ly >= H) ly = H - 1;
-        for (int x = 0; x < cw; x++) {
-            float uin = (sbits == 8) ? (float)ur[x] : (float)((const uint16_t*)ur)[x];
-            float vin = (sbits == 8) ? (float)vr[x] : (float)((const uint16_t*)vr)[x];
-            float dun = (uin - s_neutral) / smax - (float)cast_du;   // AC only
-            float dvn = (vin - s_neutral) / smax - (float)cast_dv;   // AC only
-            float m = sqrtf(dun * dun + dvn * dvn);
-            float g = g_sat;
-            if (mode == CHROMA_LUMA_RATIO)
-                g *= (1.0f - mix + mix * rup.d[(size_t)y * cw + x]);
-            float mun = m * g;
-            if (mode == CHROMA_LUMA_RATIO && mun > 1e-6f) {
-                int lx = (int)((double)x * W / cw); if (lx >= W) lx = W - 1;
-                float yy = yout_full.d[(size_t)ly * W + lx];
-                float m_max = 1.2f * (yy < 1.0f - yy ? yy : 1.0f - yy);
-                if (m_max < 0.05f) m_max = 0.05f;
-                float knee = softknee * m_max;
-                if (mun > knee) {
-                    float excess = mun - knee;
-                    float room = m_max - knee;
-                    mun = knee + excess * room / (excess + room);
-                }
-                if (mun > m_max) mun = m_max;
-            } else if (mode == CHROMA_SIMPLE) {
-                if (mun > 0.5f) mun = 0.5f;
-            }
-            float scale = (m > 1e-6f) ? (mun / m) : 0.0f;
-            double uo_v = (double)d_neutral + ((double)cast_du + (double)(dun * scale)) * dmax;
-            double vo_v = (double)d_neutral + ((double)cast_dv + (double)(dvn * scale)) * dmax;
-            if (dither) {
-                float b = DitherLsb(x, y, dm, blue);
-                uo_v += b; vo_v += b;
-            }
-            long iu = lrint(uo_v), iv2 = lrint(vo_v);
-            if (iu < 0) iu = 0; if (iu > (long)dmax) iu = (long)dmax;
-            if (iv2 < 0) iv2 = 0; if (iv2 > (long)dmax) iv2 = (long)dmax;
-            if (dbits == 8) { uo[x] = (uint8_t)iu; vo[x] = (uint8_t)iv2; }
-            else { ((uint16_t*)uo)[x] = (uint16_t)iu; ((uint16_t*)vo)[x] = (uint16_t)iv2; }
+        if (dbits == 8) {
+            Simd().round8(ud.data(), uo, cw, dmax, drow);
+            Simd().round8(vd.data(), vo, cw, dmax, drow);
+        } else {
+            Simd().round16(ud.data(), (uint16_t*)uo, cw, dmax, drow);
+            Simd().round16(vd.data(), (uint16_t*)vo, cw, dmax, drow);
         }
     }
 }
@@ -375,31 +385,21 @@ void ApplyToneCurve(const uint8_t* sp, int spitch, uint8_t* dp, int dpitch,
                     int rowbytes, int h, int sbits, int dbits,
                     const float* lut, DitherMode dm, const float* blue)
 {
-    const int selem = (sbits == 8) ? 1 : 2;
-    const int elems = rowbytes / selem;
-    const float smax = (float)((1 << sbits) - 1);
-    const float dmax = (float)((1 << dbits) - 1);
+    const int elems = rowbytes / ((sbits == 8) ? 1 : 2);
     const bool dither = (dm != DITHER_NONE) && (dbits < sbits);
+    std::vector<float> row(elems);
+    float drow[kDitherSize];
     for (int y = 0; y < h; y++) {
-        const uint8_t* srow = sp + (size_t)y * spitch;
-        uint8_t* drow = dp + (size_t)y * dpitch;
+        LoadRow(sp + (size_t)y * spitch, row.data(), elems, sbits, (float)((1 << sbits) - 1));
         for (int x = 0; x < elems; x++) {
-            float f = (sbits == 8) ? (float)srow[x] / smax
-                                   : (float)((const uint16_t*)srow)[x] / smax;
-            float pos = f * (float)(kLutSize - 1);
+            float pos = row[x] * (float)(kLutSize - 1);
             int i0 = (int)pos;
             if (i0 > kLutSize - 2) i0 = kLutSize - 2;
             if (i0 < 0) i0 = 0;
-            float frac = pos - (float)i0;
-            float yl = lut[i0] + frac * (lut[i0 + 1] - lut[i0]);
-            double v = (double)yl * (double)dmax;
-            if (dither) v += (double)DitherLsb(x, y, dm, blue);
-            long iv = lrint(v);
-            if (iv < 0) iv = 0;
-            if (iv > (long)dmax) iv = (long)dmax;
-            if (dbits == 8) drow[x] = (uint8_t)iv;
-            else            ((uint16_t*)drow)[x] = (uint16_t)iv;
+            row[x] = lut[i0] + (pos - (float)i0) * (lut[i0 + 1] - lut[i0]);
         }
+        DitherRow(y, dither, dm, blue, drow);
+        StoreRow(row.data(), dp + (size_t)y * dpitch, elems, dbits, drow);
     }
 }
 
@@ -464,13 +464,14 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
     WritablePlaneView& dy = out[0];
     WritablePlaneView& du = out[1];
     WritablePlaneView& dv = out[2];
-    const float* lut = lut_buf_;
+    std::vector<float> lut_buf(kLutSize);   // per call: frames are processed in parallel
+    const float* lut = lut_buf.data();
     const float* blue = (const float*)blue64_;
 
     TemporalAnalyzer::FrameState st = analyzer_.GetState(n, ctx);
     float black = st.black, white = st.white, tau_state = st.tau;
     if (white - black < 1e-4f) { black = 0.0f; white = 1.0f; }
-    const bool lut_ok = BuildToneLut(lut_buf_, black, white, p_.strength, p_.protect);
+    const bool lut_ok = BuildToneLut(lut_buf.data(), black, white, p_.strength, p_.protect);
     (void)lut_ok;
 
     if (p_.strength <= 0.0f) {
@@ -493,15 +494,8 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
     Buffer lvl[8];
     int L = 0;
     lvl[0].alloc(W, H);
-    for (int y = 0; y < H; y++) {
-        const uint8_t* row = sy.data + (size_t)y * sy.stride;
-        if (src_bits_ == 8)
-            for (int x = 0; x < W; x++) lvl[0].d[(size_t)y*W + x] = row[x] / smax;
-        else {
-            const uint16_t* r16 = (const uint16_t*)row;
-            for (int x = 0; x < W; x++) lvl[0].d[(size_t)y*W + x] = r16[x] / smax;
-        }
-    }
+    for (int y = 0; y < H; y++)
+        LoadRow(sy.data + (size_t)y * sy.stride, &lvl[0].d[(size_t)y * W], W, src_bits_, smax);
     const int min_dim = (W < H ? W : H);
     int want = std::min(6, std::max(2, p_.levels));
     int max_levels_dim = 1;
@@ -513,12 +507,8 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
         L++;
     }
 
-    std::vector<Buffer> det(L);
-    for (int i = 0; i < L; i++)
-        Upsample2x(lvl[i+1], det[i], lvl[i].w, lvl[i].h);
-    for (int i = 0; i < L; i++)
-        for (size_t j = 0; j < det[i].d.size(); j++)
-            det[i].d[j] = lvl[i].d[j] - det[i].d[j];
+    int lw[8], lh[8];
+    for (int i = 0; i <= L; i++) { lw[i] = lvl[i].w; lh[i] = lvl[i].h; }
 
     const float gmask = std::max(0.1f, (st.dark && p_.mask_gamma > 1.2f) ? 1.2f : p_.mask_gamma);
     Buffer& base = lvl[L];
@@ -581,7 +571,7 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
             }
         }
         Buffer full;
-        UpsampleTo(dbg, full, W, H);
+        UpsampleTo(dbg, full, W, H, lw, lh, L);
         const float dmax = (float)((1 << out_bits) - 1);
         for (int y = 0; y < H; y++) {
             uint8_t* row = dy.data + (size_t)y * dy.stride;
@@ -597,51 +587,42 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
         return;
     }
 
-    // reconstruct
+    // reconstruct: the detail of each level (level minus the enlarged original) goes onto the enlarged toned level
     Buffer cur;
     cur.alloc(base.w, base.h);
     cur.d = base.d;
     for (int i = L - 1; i >= 0; i--) {
+        const Buffer& lower = (i == L - 1) ? yin_base : lvl[i + 1];
         Buffer up;
-        Upsample2x(cur, up, lvl[i].w, lvl[i].h);
-        for (size_t j = 0; j < up.d.size(); j++) {
-            float b = up.d[j];
-            float w2 = 1.0f;
-            float dd = det[i].d[j];
-            if (fabsf(dd) > 0.10f)
-                w2 = 1.0f - 0.7f * fabsf(2.0f * b - 1.0f);
-            up.d[j] += dd * w2;
+        up.alloc(lvl[i].w, lvl[i].h);
+        WideRows original(lower, up.w), toned(cur, up.w);
+        for (int y = 0; y < up.h; y++) {
+            const RowPair r = RowsFor(y, cur.h);
+            const float *oa = original.row(r.y0), *ob = original.row(r.y1);
+            const float *na = toned.row(r.y0), *nb = toned.row(r.y1);
+            Simd().reconstruct(oa, ob, na, nb, r.f, &lvl[i].d[(size_t)y * up.w], &up.d[(size_t)y * up.w], up.w);
         }
-        cur = up;
+        cur = std::move(up);
     }
 
     // write Y
     {
-        const float dmax = (float)((1 << out_bits) - 1);
         const bool dither = (dither_ != DITHER_NONE) && (out_bits < src_bits_);
         const float lift_cap = 0.20f * (1.0f - 0.75f * p_.natural);
+        std::vector<float> row(W);
+        float drow[kDitherSize];
         for (int y = 0; y < H; y++) {
-            uint8_t* row = dy.data + (size_t)y * dy.stride;
-            for (int x = 0; x < W; x++) {
-                float o = lvl[0].d[(size_t)y*W + x];
-                float vv = cur.d[(size_t)y*W + x];
-                float dd = vv - o;
-                if (dd > lift_cap) vv = o + lift_cap;
-                double v = (double)vv * (double)dmax;
-                if (dither) v += (double)DitherLsb(x, y, dither_, blue);
-                long iv = lrint(v);
-                if (iv < 0) iv = 0;
-                if (iv > (long)dmax) iv = (long)dmax;
-                if (out_bits == 8) row[x] = (uint8_t)iv;
-                else ((uint16_t*)row)[x] = (uint16_t)iv;
-            }
+            memcpy(row.data(), &cur.d[(size_t)y * W], (size_t)W * sizeof(float));
+            Simd().limitLift(&lvl[0].d[(size_t)y * W], row.data(), W, lift_cap);
+            DitherRow(y, dither, dither_, blue, drow);
+            StoreRow(row.data(), dy.data + (size_t)y * dy.stride, W, out_bits, drow);
         }
     }
 
     // chroma
-    float avg_after = 0.f;
-    for (size_t j = 0; j < cur.d.size(); j++) avg_after += cur.d[j];
-    avg_after /= (float)cur.d.size();
+    double sum_after = 0.0;
+    for (int y = 0; y < H; y++) sum_after += Simd().sumRow(&cur.d[(size_t)y * W], W);
+    const float avg_after = (float)(sum_after / ((double)W * H));
     float g_sat = p_.saturation;
     if (p_.auto_saturation)
         g_sat *= std::min(1.5f, std::max(0.8f, 1.0f + (1.0f - avg_after) * 0.25f));
@@ -649,7 +630,7 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
 
     PlaneView suv { su.data, su.stride, su.w, su.h, src_bits_ };
     PlaneView svv { sv.data, sv.stride, sv.w, sv.h, src_bits_ };
-    ProcessChromaLR(suv, svv, du, dv, yin_base, base, cur, src_bits_, out_bits,
+    ProcessChromaLR(suv, svv, du, dv, yin_base, base, cur, lw, lh, L, src_bits_, out_bits,
                     (ChromaMode)p_.chroma_mode, g_sat, p_.luma_ratio_mix,
                     p_.chroma_softknee, dither_, blue);
 }
