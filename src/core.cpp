@@ -76,15 +76,17 @@ static void Downsample2x(const Buffer& s, Buffer& dst)
 
 static void Upsample2x(const Buffer& s, Buffer& dst, int dw, int dh)
 {
+    // an axis that already has the target size is copied
+    const bool sx = dw != s.w, sy = dh != s.h;
     dst.alloc(dw, dh);
     for (int y = 0; y < dh; y++) {
-        float gy = (y + 0.5f) * 0.5f - 0.5f;
+        float gy = sy ? (y + 0.5f) * 0.5f - 0.5f : (float)y;
         int y0 = (int)floorf(gy); float fy = gy - y0;
         int y1 = y0 + 1;
         y0 = y0 < 0 ? 0 : (y0 >= s.h ? s.h - 1 : y0);
         y1 = y1 < 0 ? 0 : (y1 >= s.h ? s.h - 1 : y1);
         for (int x = 0; x < dw; x++) {
-            float gx = (x + 0.5f) * 0.5f - 0.5f;
+            float gx = sx ? (x + 0.5f) * 0.5f - 0.5f : (float)x;
             int x0 = (int)floorf(gx); float fx = gx - x0;
             int x1 = x0 + 1;
             x0 = x0 < 0 ? 0 : (x0 >= s.w ? s.w - 1 : x0);
@@ -121,7 +123,28 @@ TemporalAnalyzer::TemporalAnalyzer(FrameSrc src, int src_bits, bool auto_points,
       fixed_black_(fixed_black), fixed_white_(fixed_white), shadow_thr_(shadow_threshold),
       alpha_(1.0f - temporal), radius_(radius), mode_(mode),
       scene_cut_(scene_cut), scene_cut_low_(scene_cut_low),
-      cooldown_init_(cooldown), cooldown_(0), suspect_(0) {}
+      cooldown_init_(cooldown)
+{
+    // The weight of the start value is temporal^lead_: below 1/1024.
+    lead_ = temporal > 0.f && temporal < 1.f ? (int)ceil(log(1.0 / 1024.0) / log((double)temporal)) : 8;
+    lead_ = std::min(700, std::max(8, lead_));
+}
+
+void TemporalAnalyzer::Range(int n, int& lo, int& hi) const
+{
+    lo = std::max(0, n - (mode_ == 1 ? radius_ : lead_));
+    hi = mode_ == 1 ? std::min(src_.num_frames - 1, n + radius_) : n;
+}
+
+std::vector<int> TemporalAnalyzer::MissingFrames(int n)
+{
+    int lo, hi;
+    Range(n, lo, hi);
+    std::vector<int> r;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int k = lo; k <= hi; k++) if (!raw_cache_.count(k)) r.push_back(k);
+    return r;
+}
 
 TemporalAnalyzer::FrameState TemporalAnalyzer::Lerp(const FrameState& p, const RawFrameParams& r, float a)
 {
@@ -131,66 +154,44 @@ TemporalAnalyzer::FrameState TemporalAnalyzer::Lerp(const FrameState& p, const R
                        r.dark };
 }
 
+// The state depends only on the clip, not on the order in which frames are requested: the IIR filter always starts
+// lead_ frames before n, where its start value has faded out.
 TemporalAnalyzer::FrameState TemporalAnalyzer::GetState(int n, void* ctx)
 {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = state_cache_.find(n);
-    if (it != state_cache_.end()) return it->second;
+    int lo, hi;
+    Range(n, lo, hi);
 
     if (mode_ == 1) {
         FrameState acc { 0, 0, 0, 0 };
-        int cnt = 0;
-        for (int k = n - radius_; k <= n + radius_; k++) {
-            if (k < 0 || k >= src_.num_frames) continue;
+        for (int k = lo; k <= hi; k++) {
             RawFrameParams r = GetRaw(k, ctx);
             acc.black += r.black; acc.white += r.white; acc.tau += r.tau;
-            cnt++;
         }
-        if (cnt == 0) cnt = 1;
-        FrameState s { acc.black / cnt, acc.white / cnt, acc.tau / cnt, 0 };
-        state_cache_[n] = s;
-        return s;
+        const int cnt = hi - lo + 1;
+        return FrameState { acc.black / cnt, acc.white / cnt, acc.tau / cnt, 0 };
     }
 
-    int m = -1;
-    if (!state_cache_.empty()) {
-        auto it2 = state_cache_.lower_bound(n);
-        if (it2 != state_cache_.begin()) { --it2; m = it2->first; }
-    }
-    const int max_gap = radius_ * 2;
-    if (m < 0 || n - m > max_gap) {
-        RawFrameParams r = GetRaw(n, ctx);
-        FrameState s { r.black, r.white, r.tau, r.dark };
-        state_cache_[n] = s;
-        cooldown_ = cooldown_init_; suspect_ = 0;
-        return s;
-    }
-    for (int i = m + 1; i <= n; i++) {
-        RawFrameParams r  = GetRaw(i, ctx);
-        RawFrameParams rp = GetRaw(i - 1, ctx);
+    RawFrameParams rp = GetRaw(lo, ctx);
+    FrameState cur { rp.black, rp.white, rp.tau, rp.dark };
+    bool suspect = false;
+    for (int i = lo + 1; i <= n; i++) {
+        RawFrameParams r = GetRaw(i, ctx);
         r.score = SceneScoreV2(rp, r);
-        const FrameState& prev = state_cache_[i - 1];
-        FrameState cur;
-        if (cooldown_ > 0) cooldown_--;
-        if (r.score >= scene_cut_) {
+        if (r.score >= scene_cut_ || (r.score >= scene_cut_low_ && suspect)) {
             cur = FrameState{ r.black, r.white, r.tau, r.dark };
-            cooldown_ = cooldown_init_; suspect_ = 0;
+            suspect = false;
         } else if (r.score >= scene_cut_low_) {
-            if (suspect_) {
-                cur = FrameState{ r.black, r.white, r.tau, r.dark };
-                cooldown_ = cooldown_init_; suspect_ = 0;
-            } else {
-                suspect_ = 1;
-                float a = alpha_ * 2.5f; if (a > 1.f) a = 1.f;
-                cur = Lerp(prev, r, a);
-            }
+            suspect = true;
+            float a = alpha_ * 2.5f; if (a > 1.f) a = 1.f;
+            cur = Lerp(cur, r, a);
         } else {
-            suspect_ = 0;
-            cur = Lerp(prev, r, alpha_);
+            suspect = false;
+            cur = Lerp(cur, r, alpha_);
         }
-        state_cache_[i] = cur;
+        rp = r;
     }
-    return state_cache_[n];
+    return cur;
 }
 
 RawFrameParams TemporalAnalyzer::GetRaw(int n, void* ctx)
@@ -238,13 +239,25 @@ RawFrameParams TemporalAnalyzer::GetRaw(int n, void* ctx)
 }
 
 // ---- chroma ----
-static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh)
+// Enlarges a map of pyramid base size to dw x dh. Each axis follows the pyramid level sizes (lw[i], lh[i], i = L is the
+// base) up to its target, so the map stays aligned with the picture at sizes that do not halve evenly (e.g. 1080p) and
+// when only one axis is subsampled (4:2:2).
+static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh, const int* lw, const int* lh, int L)
 {
     Buffer cur = s;
-    while (cur.w < dw || cur.h < dh) {
+    if (cur.w > dw || cur.h > dh) {   // tiny frames: base larger than the chroma planes
         Buffer nx;
-        int tw = cur.w * 2 < dw ? cur.w * 2 : dw;
-        int th = cur.h * 2 < dh ? cur.h * 2 : dh;
+        nx.alloc(std::min(cur.w, dw), std::min(cur.h, dh));
+        for (int y = 0; y < nx.h; y++)
+            for (int x = 0; x < nx.w; x++)
+                nx.d[(size_t)y * nx.w + x] = cur.d[(size_t)(y * cur.h / nx.h) * cur.w + x * cur.w / nx.w];
+        cur = nx;
+    }
+    for (int i = L - 1; i >= 0; i--) {
+        const int tw = (lw[i] <= dw && lw[i] > cur.w) ? lw[i] : cur.w;
+        const int th = (lh[i] <= dh && lh[i] > cur.h) ? lh[i] : cur.h;
+        if (tw == cur.w && th == cur.h) continue;
+        Buffer nx;
         Upsample2x(cur, nx, tw, th);
         cur = nx;
     }
@@ -254,7 +267,8 @@ static void UpsampleTo(const Buffer& s, Buffer& dst, int dw, int dh)
 static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
                             WritablePlaneView& du, WritablePlaneView& dv,
                             const Buffer& yin_base, const Buffer& yout_base,
-                            const Buffer& yout_full, int sbits, int dbits,
+                            const Buffer& yout_full, const int* lw, const int* lh, int L,
+                            int sbits, int dbits,
                             ChromaMode mode, float g_sat, float mix, float softknee,
                             DitherMode dm, const float* blue)
 {
@@ -290,7 +304,7 @@ static void ProcessChromaLR(const PlaneView& suv, const PlaneView& svv,
             float r = (yout_base.d[j] + eps) / (yin_base.d[j] + eps);
             rbase.d[j] = std::min(1.5f, std::max(0.8f, r));
         }
-        UpsampleTo(rbase, rup, cw, ch);
+        UpsampleTo(rbase, rup, cw, ch, lw, lh, L);
     }
 
     for (int y = 0; y < ch; y++) {
@@ -464,13 +478,14 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
     WritablePlaneView& dy = out[0];
     WritablePlaneView& du = out[1];
     WritablePlaneView& dv = out[2];
-    const float* lut = lut_buf_;
+    std::vector<float> lut_buf(kLutSize);   // per call: frames are processed in parallel
+    const float* lut = lut_buf.data();
     const float* blue = (const float*)blue64_;
 
     TemporalAnalyzer::FrameState st = analyzer_.GetState(n, ctx);
     float black = st.black, white = st.white, tau_state = st.tau;
     if (white - black < 1e-4f) { black = 0.0f; white = 1.0f; }
-    const bool lut_ok = BuildToneLut(lut_buf_, black, white, p_.strength, p_.protect);
+    const bool lut_ok = BuildToneLut(lut_buf.data(), black, white, p_.strength, p_.protect);
     (void)lut_ok;
 
     if (p_.strength <= 0.0f) {
@@ -512,6 +527,9 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
         Downsample2x(lvl[L], lvl[L+1]);
         L++;
     }
+
+    int lw[8], lh[8];
+    for (int i = 0; i <= L; i++) { lw[i] = lvl[i].w; lh[i] = lvl[i].h; }
 
     std::vector<Buffer> det(L);
     for (int i = 0; i < L; i++)
@@ -581,7 +599,7 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
             }
         }
         Buffer full;
-        UpsampleTo(dbg, full, W, H);
+        UpsampleTo(dbg, full, W, H, lw, lh, L);
         const float dmax = (float)((1 << out_bits) - 1);
         for (int y = 0; y < H; y++) {
             uint8_t* row = dy.data + (size_t)y * dy.stride;
@@ -649,7 +667,7 @@ void HDRAGCCore::processFrame(const PlaneView yuv_in[3], WritablePlaneView out[3
 
     PlaneView suv { su.data, su.stride, su.w, su.h, src_bits_ };
     PlaneView svv { sv.data, sv.stride, sv.w, sv.h, src_bits_ };
-    ProcessChromaLR(suv, svv, du, dv, yin_base, base, cur, src_bits_, out_bits,
+    ProcessChromaLR(suv, svv, du, dv, yin_base, base, cur, lw, lh, L, src_bits_, out_bits,
                     (ChromaMode)p_.chroma_mode, g_sat, p_.luma_ratio_mix,
                     p_.chroma_softknee, dither_, blue);
 }
